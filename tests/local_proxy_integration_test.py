@@ -309,6 +309,52 @@ async def test_local_proxy_live_forwards_openai_and_anthropic_requests() -> None
 
 
 @pytest.mark.asyncio
+async def test_websocket_handshake_failure_does_not_expose_static_query(caplog) -> None:
+    outcomes: list[ProxyWebSocketOutcome] = []
+    completed = asyncio.Event()
+    upstream_app = web.Application()
+
+    async def upstream(request: web.Request) -> web.Response:
+        assert request.query["key"] == "private-value"
+        return web.Response(status=403)
+
+    upstream_app.router.add_get("/realtime", upstream)
+    upstream_runner, _, upstream_url = await _start_test_server(upstream_app)
+
+    async def on_complete(outcome: ProxyWebSocketOutcome) -> None:
+        outcomes.append(outcome)
+        completed.set()
+
+    try:
+        async with new_client_session() as session:
+            proxy_app = web.Application()
+
+            async def proxy(request: web.Request) -> web.StreamResponse:
+                return await proxy_websocket_request(
+                    request=request,
+                    http_session=session,
+                    upstream_http_url=f"{upstream_url}/realtime?key=private-value",
+                    upstream_headers={},
+                    on_complete=on_complete,
+                )
+
+            proxy_app.router.add_get("/realtime", proxy)
+            proxy_runner, _, proxy_url = await _start_test_server(proxy_app)
+            try:
+                async with session.ws_connect(f"{proxy_url}/realtime") as socket:
+                    await socket.receive(timeout=5)
+                await asyncio.wait_for(completed.wait(), timeout=5)
+            finally:
+                await proxy_runner.cleanup()
+        assert outcomes[0].status == 403
+        assert outcomes[0].error == "websocket handshake failed (HTTP 403)"
+        assert "private-value" not in str(outcomes)
+        assert "private-value" not in caplog.text
+    finally:
+        await upstream_runner.cleanup()
+
+
+@pytest.mark.asyncio
 async def test_websocket_proxy_idle_connection_survives_low_heartbeats() -> None:
     heartbeat = 0.5
     outcomes: list[ProxyWebSocketOutcome] = []
