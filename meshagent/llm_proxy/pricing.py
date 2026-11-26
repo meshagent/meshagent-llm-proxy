@@ -1,5 +1,7 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from math import isfinite
+import os
 
 from meshagent.anthropic.usage import preprocess_anthropic_usage
 from meshagent.openai.tools.usage import preprocess_openai_usage
@@ -1410,6 +1412,11 @@ pricing = {
         "room": {"minutes": 0.01},
         # $0.05 per GiB-month, prorated daily using a 30-day billing month.
         "daily-storage": {"gibibyte_days": 0.05 / 30},
+        # US Standard multi-region, hierarchical namespace, plus 10%.
+        "daily-storage-operations": {
+            "class_a_operations": per_thousand(0.0143),
+            "class_b_operations": per_thousand(0.00055),
+        },
     },
     "meshagent.perplexity": {
         "sonar-deep-research": {
@@ -1476,6 +1483,14 @@ def usage_unit_price(*, provider: str, model: str, usage_type: str) -> float | N
         return None
     model_rate = model_rates.get(usage_type)
     if model_rate is not None:
+        if provider == "meshagent" and model == "daily-storage-operations":
+            setting = f"MESHAGENT_STORAGE_{usage_type.upper()}_USD_PER_THOUSAND"
+            override = os.getenv(setting)
+            if override is not None:
+                rate = float(override)
+                if not isfinite(rate) or rate < 0:
+                    raise ValueError(f"{setting} must be a finite nonnegative rate")
+                return per_thousand(rate)
         return model_rate
     return _TOOL_USAGE_PRICING.get(provider, {}).get(usage_type)
 
