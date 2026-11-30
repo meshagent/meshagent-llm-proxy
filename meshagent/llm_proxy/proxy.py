@@ -268,28 +268,29 @@ async def proxy_websocket_request(
             )
 
     except aiohttp.WSServerHandshakeError as ex:
-        error_message = str(ex).strip() or "websocket handshake failed"
+        # Exception strings can include the URL and static provider query values.
+        error_message = f"websocket handshake failed (HTTP {ex.status})"
         outcome = ProxyWebSocketOutcome(
             status=ex.status,
             client_close_code=client_ws.close_code,
             upstream_close_code=None,
             error=error_message,
         )
-        logger.exception("WebSocket tunnel failed to %s", upstream_ws_url, exc_info=ex)
+        logger.error("WebSocket tunnel failed: %s", error_message)
         try:
             await client_ws.close(code=1011, message=b"tunnel error")
         except Exception:
             pass
 
     except Exception as ex:
-        error_message = str(ex).strip() or ex.__class__.__name__
+        error_message = f"websocket tunnel failed ({type(ex).__name__})"
         outcome = ProxyWebSocketOutcome(
             status=None,
             client_close_code=client_ws.close_code,
             upstream_close_code=None,
             error=error_message,
         )
-        logger.exception("WebSocket tunnel failed to %s", upstream_ws_url, exc_info=ex)
+        logger.error("WebSocket tunnel failed: %s", error_message)
         try:
             await client_ws.close(code=1011, message=b"tunnel error")
         except Exception:
