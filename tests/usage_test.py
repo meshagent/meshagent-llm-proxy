@@ -15,10 +15,75 @@ from meshagent.llm_proxy.usage import (
     extract_anthropic_compatible_completion_usage,
     extract_anthropic_completion_usage,
     extract_openai_compatible_completion_usage,
+    extract_openai_compatible_completion_usages,
     extract_openai_completion_usage,
     extract_openai_transcription_model_from_session,
     merge_cumulative_message_usage,
 )
+
+
+@pytest.mark.parametrize("model", ["gpt-image-2.6-sunburst", "gpt-image-2.6-flare"])
+def test_openai_responses_prices_image_tool_usage_separately(model: str) -> None:
+    request = {"model": "gpt-5.5", "service_tier": "priority"}
+    response = {
+        "status": "completed",
+        "model": "gpt-5.5",
+        "usage": {"input_tokens": 55, "output_tokens": 8},
+        "tools": [{"type": "image_generation", "model": model}],
+        "tool_usage": {
+            "image_gen": {
+                "input_tokens": 120,
+                "input_tokens_details": {"text_tokens": 40, "image_tokens": 80},
+                "cached_tokens": 50,
+                "cached_tokens_details": {
+                    "cached_text_tokens": 10,
+                    "cached_image_tokens": 40,
+                },
+                "output_tokens": 824,
+            },
+        },
+    }
+    base, image = extract_openai_compatible_completion_usages(
+        provider="openai",
+        model="gpt-5.5",
+        request=request,
+        response=response,
+        api_path="/v1/responses",
+    )
+    assert base.model == "gpt-5.5"
+    assert "image_output_tokens" not in base.tokens
+    assert image.model == model
+    assert image.tokens == {
+        "input_tokens": 30,
+        "cached_tokens": 10,
+        "image_input_tokens": 40,
+        "image_cached_tokens": 40,
+        "image_output_tokens": 824,
+    }
+    assert sum(
+        item.amount
+        for item in build_usage_pricing_line_items(
+            provider="openai",
+            model=image.model,
+            usage=image.tokens,
+        )
+        if not item.is_surcharge
+    ) == pytest.approx(0.0252825)
+
+    del response["tool_usage"]["image_gen"]["cached_tokens_details"]
+    _, image = extract_openai_compatible_completion_usages(
+        provider="openai",
+        model="gpt-5.5",
+        request=request,
+        response=response,
+        api_path="/v1/responses",
+    )
+    assert image.tokens == {
+        "input_tokens": 40,
+        "image_input_tokens": 30,
+        "image_cached_tokens": 50,
+        "image_output_tokens": 824,
+    }
 
 
 @pytest.mark.parametrize(

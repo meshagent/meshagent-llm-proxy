@@ -29,10 +29,11 @@ from meshagent.llm_proxy.usage import (
     UsageEvent,
     extract_anthropic_compatible_completion_usage,
     extract_openai_audio_speech_usage,
-    extract_openai_compatible_completion_usage,
+    extract_openai_compatible_completion_usages,
     extract_openai_image_usage,
     extract_openai_realtime_usage,
     extract_openai_transcription_model_from_session,
+    openai_compatible_sse_usage_payload,
     merge_cumulative_message_usage,
 )
 
@@ -604,13 +605,15 @@ class LocalLLMProxyServer:
                     if isinstance(service_tier, str) and service_tier.strip() != "":
                         request_payload["service_tier"] = service_tier.strip()
 
-                    usage = extract_openai_compatible_completion_usage(
+                    usages = extract_openai_compatible_completion_usages(
                         provider=provider,
                         model=response_model.strip(),
                         request=request_payload,
                         response=response_payload,
+                        api_path=api_path,
                     )
-                    await self._record_usage(request_id=request_id, usage=usage)
+                    for usage in usages:
+                        await self._record_usage(request_id=request_id, usage=usage)
 
                 return await proxy_websocket_request(
                     request=request,
@@ -684,35 +687,27 @@ class LocalLLMProxyServer:
                                             payload = None
 
                                         if isinstance(payload, dict):
-                                            if current_event.event in {
-                                                "response.completed",
-                                                "response.incomplete",
-                                            }:
-                                                usage = extract_openai_compatible_completion_usage(
+                                            usage_payload = (
+                                                openai_compatible_sse_usage_payload(
+                                                    provider=provider,
+                                                    api_path=api_path,
+                                                    event=current_event.event,
+                                                    payload=payload,
+                                                )
+                                            )
+                                            if usage_payload is not None:
+                                                usages = extract_openai_compatible_completion_usages(
                                                     provider=provider,
                                                     model=model,
                                                     request=json_request,
-                                                    response=payload.get("response")
-                                                    or payload,
+                                                    response=usage_payload,
+                                                    api_path=api_path,
                                                 )
-                                                await self._record_usage(
-                                                    request_id=request_id,
-                                                    usage=usage,
-                                                )
-                                            elif (
-                                                api_path == "/v1/chat/completions"
-                                                and "usage" in payload
-                                            ):
-                                                usage = extract_openai_compatible_completion_usage(
-                                                    provider=provider,
-                                                    model=model,
-                                                    request=json_request,
-                                                    response=payload,
-                                                )
-                                                await self._record_usage(
-                                                    request_id=request_id,
-                                                    usage=usage,
-                                                )
+                                                for usage in usages:
+                                                    await self._record_usage(
+                                                        request_id=request_id,
+                                                        usage=usage,
+                                                    )
                                 elif not line.startswith(":"):
                                     lines.append(line)
                             else:
@@ -751,14 +746,14 @@ class LocalLLMProxyServer:
 
                 body = bytes(data)
                 if isinstance(json_response, dict):
-                    usage = None
+                    usages = []
                     if (
                         200 <= resp.status < 300
                         and model is not None
                         and json_request is not None
-                        and "usage" in json_response
+                        and ("usage" in json_response or api_path == "/v1/responses")
                     ):
-                        usage = extract_openai_compatible_completion_usage(
+                        usages = extract_openai_compatible_completion_usages(
                             provider=provider,
                             model=model,
                             request=json_request,
@@ -776,8 +771,11 @@ class LocalLLMProxyServer:
                             request=json_request,
                             response=json_response,
                         )
+                        if usage is not None:
+                            usages.append(usage)
 
-                    await self._record_usage(request_id=request_id, usage=usage)
+                    for usage in usages:
+                        await self._record_usage(request_id=request_id, usage=usage)
                     body = json.dumps(json_response).encode("utf-8")
 
                 await response.write(body)

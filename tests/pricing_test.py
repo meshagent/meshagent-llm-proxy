@@ -213,9 +213,25 @@ def test_new_audio_models_bill_fractional_minutes(model, rate):
     ] == pytest.approx(rate / 2)
 
 
-@pytest.mark.parametrize("model", ["gpt-image-2.5-sunburst", "gpt-image-2.5-flare"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gpt-image-2.5-sunburst",
+        "gpt-image-2.5-flare",
+        "gpt-image-2.6-sunburst",
+        "gpt-image-2.6-flare",
+    ],
+)
 def test_new_image_model_prices(model):
-    assert pricing["openai"][model] == pricing["openai"]["gpt-image-2"]
+    assert pricing["openai"][model] == pytest.approx(
+        {
+            "input_tokens": 5.00 / 1_000_000,
+            "cached_tokens": 1.25 / 1_000_000,
+            "image_input_tokens": 8.00 / 1_000_000,
+            "image_cached_tokens": 2.00 / 1_000_000,
+            "image_output_tokens": 30.00 / 1_000_000,
+        }
+    )
 
 
 def test_new_realtime_mini_model_prices():

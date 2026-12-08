@@ -1011,6 +1011,8 @@ pricing = {
         "gpt-image-2": gpt_image_2_pricing,
         "gpt-image-2.5-sunburst": gpt_image_2_pricing,
         "gpt-image-2.5-flare": gpt_image_2_pricing,
+        "gpt-image-2.6-sunburst": gpt_image_2_pricing,
+        "gpt-image-2.6-flare": gpt_image_2_pricing,
         "gpt-image-1.5": {
             # Text tokens
             "input_tokens": per_million(5.00),

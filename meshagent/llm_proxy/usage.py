@@ -170,10 +170,138 @@ def extract_openai_compatible_completion_usage(
         _add_openai_web_search_usage(
             tokens, model=resolved_model, request=request, response=response
         )
+        if (
+            api_path is not None
+            and api_path.startswith("/v1/images/")
+            and resolved_model.startswith("gpt-image-2")
+        ):
+            output_tokens = tokens.pop("output_tokens", None)
+            if output_tokens is not None and "image_tokens" not in _object_field(
+                usage, "output_tokens_details"
+            ):
+                tokens.setdefault("image_output_tokens", output_tokens)
     if not tokens:
         return None
 
     return ModelUsage(provider=provider, model=resolved_model, tokens=tokens)
+
+
+def extract_openai_compatible_completion_usages(
+    *,
+    provider: str,
+    model: str,
+    request: dict[str, Any],
+    response: dict[str, Any],
+    api_path: str | None = None,
+) -> list[ModelUsage]:
+    base_usage = extract_openai_compatible_completion_usage(
+        provider=provider,
+        model=model,
+        request=request,
+        response=response,
+        api_path=api_path,
+    )
+    usages = [base_usage] if base_usage is not None else []
+    if provider == "openai" and api_path == "/v1/responses":
+        image_usage = _extract_openai_responses_image_usage(request, response)
+        if image_usage is not None:
+            usages.append(image_usage)
+    return usages
+
+
+def openai_compatible_sse_usage_payload(
+    *, provider: str, api_path: str, event: str, payload: dict[str, Any]
+) -> dict[str, Any] | None:
+    if event in {"response.completed", "response.incomplete"}:
+        response = payload.get("response")
+        return response if isinstance(response, dict) else payload
+    image_completed = (
+        provider == "openai"
+        and api_path.startswith("/v1/images/")
+        and event in {"image_generation.completed", "image_edit.completed"}
+    )
+    if (api_path == "/v1/chat/completions" or image_completed) and "usage" in payload:
+        return payload
+    return None
+
+
+def _object_field(parent: dict[str, Any], key: str) -> dict[str, Any]:
+    value = parent.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _image_token_count(usage: dict[str, Any], key: str) -> int | None:
+    value = usage.get(key)
+    return value if type(value) is int and value >= 0 else None
+
+
+def _extract_openai_responses_image_usage(
+    request: dict[str, Any], response: dict[str, Any]
+) -> ModelUsage | None:
+    if response.get("status") in ("queued", "in_progress"):
+        return None
+    usage = _object_field(_object_field(response, "tool_usage"), "image_gen")
+    input_total = _image_token_count(usage, "input_tokens")
+    output_total = _image_token_count(usage, "output_tokens")
+    if input_total is None or output_total is None:
+        return None
+
+    # Hosted tool usage is separate from the base model's usage and service tier.
+    # https://developers.openai.com/api/reference/resources/responses/methods/create
+    model = next(
+        (
+            tool["model"]
+            for payload in (response, request)
+            if isinstance(tools := payload.get("tools"), list)
+            for tool in tools
+            if isinstance(tool, dict)
+            and tool.get("type") == "image_generation"
+            and isinstance(tool.get("model"), str)
+        ),
+        "gpt-image-2.6-sunburst",
+    )
+    model_pricing = pricing["openai"].get(model)
+    if model_pricing is None:
+        return None
+
+    details = _object_field(usage, "input_tokens_details")
+    text = _image_token_count(details, "text_tokens")
+    image = _image_token_count(details, "image_tokens")
+    if text is None:
+        text = max(0, input_total - (image or 0))
+    if image is None:
+        image = max(0, input_total - text)
+
+    cache = _object_field(usage, "cached_tokens_details")
+    cached_text = _image_token_count(cache, "cached_text_tokens")
+    cached_image = _image_token_count(cache, "cached_image_tokens")
+    cached_total = _image_token_count(usage, "cached_tokens") or 0
+    # With an aggregate cache count and no split, apply the larger image discount first.
+    if cached_image is None:
+        cached_image = max(0, cached_total - (cached_text or 0))
+    cached_image = min(image, cached_image)
+    if cached_text is None:
+        cached_text = max(0, cached_total - cached_image)
+    cached_text = min(text, cached_text)
+
+    output = _object_field(usage, "output_tokens_details")
+    output_text = _image_token_count(output, "text_tokens") or 0
+    output_image = _image_token_count(output, "image_tokens")
+    if output_image is None:
+        output_image = max(0, output_total - output_text)
+    tokens = {
+        key: float(count)
+        for key, count in {
+            "input_tokens": text - cached_text,
+            "cached_tokens": cached_text,
+            "image_input_tokens": image - cached_image,
+            "image_cached_tokens": cached_image,
+            "image_output_tokens": output_image,
+            "output_tokens": output_text,
+        }.items()
+        if count > 0 and key in model_pricing
+    }
+    return ModelUsage(provider="openai", model=model, tokens=tokens) if tokens else None
 
 
 def _add_openai_web_search_usage(
