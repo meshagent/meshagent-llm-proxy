@@ -499,7 +499,9 @@ def merge_cumulative_message_usage(
     totals: dict[str, Any], usage: Mapping[str, object]
 ) -> None:
     for key, value in usage.items():
-        if isinstance(value, int | float):
+        if key == "speed" and value in ("standard", "fast"):
+            totals[key] = value
+        elif isinstance(value, int | float):
             previous = totals.get(key)
             if not isinstance(previous, int | float) or value > previous:
                 totals[key] = value

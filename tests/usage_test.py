@@ -144,6 +144,35 @@ def test_openai_web_search_billing(
         ] == [(usage_type, reported if reported is not None else 1, unit_price)]
 
 
+@pytest.mark.parametrize("speed,suffix", [("fast", "_fast"), ("standard", "")])
+def test_anthropic_stream_prices_reported_speed_and_preserves_cache_ttl(speed, suffix):
+    stream_usage = {}
+    merge_cumulative_message_usage(
+        stream_usage,
+        {
+            "speed": speed,
+            "cache_creation_input_tokens": 300,
+            "cache_creation": {
+                "ephemeral_1h_input_tokens": 100,
+                "ephemeral_5m_input_tokens": 200,
+            },
+        },
+    )
+    for count in (1, 4, 4):
+        merge_cumulative_message_usage(stream_usage, {"output_tokens": count})
+    usage = extract_anthropic_completion_usage(
+        model="claude-fable-5-2",
+        request={"speed": "fast"},
+        response={"usage": stream_usage},
+    )
+    assert usage is not None
+    assert usage.tokens == {
+        f"cache_creation_input_tokens{suffix}": 200,
+        f"cache_creation_input_tokens_1h{suffix}": 100,
+        f"output_tokens{suffix}": 4,
+    }
+
+
 def test_anthropic_web_search_cumulative_usage_keeps_the_final_search_count() -> None:
     stream_usage = {}
     for count in (0, 2, 2, 1):
@@ -374,6 +403,7 @@ def test_grok_responses_and_messages_usage_use_grok_pricing() -> None:
 
 def test_grok_current_models_and_paths_are_exposed() -> None:
     assert set(pricing["grok"]) == {
+        "grok-4.7",
         "grok-4.6",
         "grok-build-0.1",
         "grok-4.5",
@@ -382,6 +412,7 @@ def test_grok_current_models_and_paths_are_exposed() -> None:
         "grok-4.20-0309-reasoning",
         "grok-4.20-0309-non-reasoning",
     }
+    assert pricing["grok"]["grok-4.7"] == pricing["grok"]["grok-4.6"]
     assert pricing["grok"]["grok-4.6"]["input_tokens"] == pytest.approx(2e-6)
     assert pricing["grok"]["grok-4.6"]["cached_tokens"] == pytest.approx(0.5e-6)
     assert pricing["grok"]["grok-4.6"]["output_tokens"] == pytest.approx(6e-6)

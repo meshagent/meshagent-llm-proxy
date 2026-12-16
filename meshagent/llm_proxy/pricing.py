@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 from math import isfinite
 import os
 
-from meshagent.anthropic.usage import preprocess_anthropic_usage
+from meshagent.anthropic.usage import ANTHROPIC_FAST_MODELS, preprocess_anthropic_usage
 from meshagent.openai.tools.usage import preprocess_openai_usage
 
 
@@ -35,30 +35,6 @@ class ChargeSpec:
     description: str
 
 
-OPENAI_LONG_CONTEXT_THRESHOLDS = {
-    # Source: https://platform.openai.com/docs/pricing
-    # Context-length pricing applies above 272K input tokens.
-    "gpt-5.4": 272000,
-    "gpt-5.4-2026-03-05": 272000,
-    "gpt-5.4-pro": 272000,
-    "gpt-5.4-pro-2026-03-05": 272000,
-    "gpt-5.5": 272000,
-    "gpt-5.5-2026-04-23": 272000,
-    "gpt-5.5-pro": 272000,
-    "gpt-5.5-pro-2026-04-23": 272000,
-    "gpt-5.6": 272000,
-    "gpt-5.6-sol": 272000,
-    "gpt-5.6-terra": 272000,
-    "gpt-5.6-luna": 272000,
-    "gpt-6-astra": 272000,
-    "gpt-6-sol": 272000,
-    "gpt-6.1-sol": 272000,
-    "gpt-6.1-terra": 272000,
-    "gpt-6.2-astra": 272000,
-    "gpt-6.2-sol": 272000,
-    "gpt-6-luna": 272000,
-}
-
 # Midnight Pacific time on March 1, 2027.
 GPT_6_2_ULTRAFAST_PROMOTION_END = datetime(2027, 3, 1, 8, tzinfo=UTC)
 
@@ -79,6 +55,8 @@ def _openai_input_tokens_for_context_pricing(tokens: dict[str, float]) -> float:
             key.startswith("input_tokens")
             or key.startswith("cached_tokens")
             or key.startswith("cache_write_tokens")
+            or key.startswith("audio_input_tokens")
+            or key.startswith("audio_cached_tokens")
         ):
             total += float(value)
     return total
@@ -194,10 +172,21 @@ def _to_float(value) -> float | None:
 def preprocess_openai_audio_minutes_usage(
     *, model: str, usage: dict
 ) -> dict[str, float] | None:
-    del model
-
     if not isinstance(usage, dict):
         return None
+
+    if model in {"gpt-live-1", "gpt-live-1.1"}:
+        # Live's cumulative seconds include both active and paused inference.
+        # https://developers.openai.com/api/reference/resources/live/
+        total = _to_float(usage.get("seconds"))
+        active = _to_float(usage.get("active_seconds"))
+        paused = _to_float(usage.get("paused_seconds"))
+        if total is not None or active is not None or paused is not None:
+            if active is None:
+                active = max(0.0, (total or 0.0) - (paused or 0.0))
+            if paused is None:
+                paused = max(0.0, (total or 0.0) - active)
+            return {"audio_minutes": active / 60.0, "standby_minutes": paused / 60.0}
 
     audio_minutes = _to_float(usage.get("audio_minutes"))
     if audio_minutes is not None:
@@ -254,6 +243,7 @@ preprocessors = {
         "gpt-live-transcribe": preprocess_openai_audio_minutes_usage,
         "gpt-transcribe": preprocess_openai_audio_minutes_usage,
         "gpt-live-1": preprocess_openai_audio_minutes_usage,
+        "gpt-live-1.1": preprocess_openai_audio_minutes_usage,
         "whisper-1": preprocess_openai_audio_minutes_usage,
     },
     "anthropic": {
@@ -545,6 +535,12 @@ gpt_5_2_pricing = {
     "output_tokens_priority": per_million(28.00),
 }
 
+# https://developers.openai.com/api/docs/models/gpt-5.2-pro
+gpt_5_2_pro_pricing = {
+    "input_tokens": per_million(21.00),
+    "output_tokens": per_million(168.00),
+}
+
 gpt_5_3_pricing = {
     # Standard
     "input_tokens": per_million(1.75),
@@ -665,105 +661,133 @@ gpt_5_5_pro_pricing = {
 }
 
 
-# Sources:
 # https://developers.openai.com/api/docs/pricing
-# https://openai.com/index/advancing-the-price-performance-frontier-with-gpt-5-6/
-# Cache reads default to 10% of uncached input; cache writes cost 125%.
+# Fast mode uses the legacy Priority token keys for historical usage reports.
+_OPENAI_TIER_MULTIPLIERS = {
+    "flex": 0.5,
+    "priority": 2,
+    "ultrafast": 6,
+    "ultrafast_promo": 3,
+}
+
+
 def openai_cached_text_pricing(
-    *, input_price: float, output_price: float, cache_read_multiplier: float = 0.10
+    *,
+    input_price: float,
+    output_price: float,
+    cache_read_multiplier: float = 0.10,
+    tiers: tuple[str, ...] = ("flex", "priority"),
+    cache_writes: bool = True,
+    audio_input: bool = False,
+    image_generation: bool = True,
 ) -> dict[str, float]:
-    cached_price = input_price * cache_read_multiplier
-    return {
-        # Standard, short context.
-        "input_tokens": per_million(input_price),
-        "cached_tokens": per_million(cached_price),
-        "cache_write_tokens": per_million(input_price * 1.25),
-        "output_tokens": per_million(output_price),
-        # Flex, short context.
-        "input_tokens_flex": per_million(input_price * 0.50),
-        "cached_tokens_flex": per_million(cached_price * 0.50),
-        "cache_write_tokens_flex": per_million(input_price * 0.625),
-        "output_tokens_flex": per_million(output_price * 0.50),
-        # Fast mode (legacy Priority token keys), short context.
-        "input_tokens_priority": per_million(input_price * 2.00),
-        "cached_tokens_priority": per_million(cached_price * 2.00),
-        "cache_write_tokens_priority": per_million(input_price * 2.50),
-        "output_tokens_priority": per_million(output_price * 2.00),
-        # Standard, long context.
-        "input_tokens_long": per_million(input_price * 2.00),
-        "cached_tokens_long": per_million(cached_price * 2.00),
-        "cache_write_tokens_long": per_million(input_price * 2.50),
-        "output_tokens_long": per_million(output_price * 1.50),
-        # Flex, long context.
-        "input_tokens_flex_long": per_million(input_price),
-        "cached_tokens_flex_long": per_million(cached_price),
-        "cache_write_tokens_flex_long": per_million(input_price * 1.25),
-        "output_tokens_flex_long": per_million(output_price * 0.75),
-        # Fast mode (legacy Priority token keys), long context.
-        "input_tokens_priority_long": per_million(input_price * 4.00),
-        "cached_tokens_priority_long": per_million(cached_price * 4.00),
-        "cache_write_tokens_priority_long": per_million(input_price * 5.00),
-        "output_tokens_priority_long": per_million(output_price * 3.00),
-        # Image generation tool tokens use the default GPT Image 2 pricing.
-        "image_input_tokens": per_million(8.00),
-        "image_cached_tokens": per_million(2.00),
-        "image_output_tokens": per_million(30.00),
-    }
+    rates = {}
+    for context, input_factor, output_factor in (("", 1, 1), ("_long", 2, 1.5)):
+        for tier in ("", *tiers):
+            multiplier = _OPENAI_TIER_MULTIPLIERS[tier] if tier else 1
+            suffix = f"_{tier}{context}" if tier else context
+            input_rate = per_million(input_price * input_factor) * multiplier
+            cached_rate = (
+                per_million(input_price * cache_read_multiplier * input_factor)
+                * multiplier
+            )
+            rates[f"input_tokens{suffix}"] = input_rate
+            rates[f"cached_tokens{suffix}"] = cached_rate
+            if cache_writes:
+                rates[f"cache_write_tokens{suffix}"] = (
+                    per_million(input_price * input_factor * 1.25) * multiplier
+                )
+                rates[f"cache_write_tokens_12h{suffix}"] = (
+                    per_million(input_price * input_factor * 2.5) * multiplier
+                )
+            if audio_input:
+                # OpenAI's reported billable audio tokens already include the audio multiplier.
+                rates[f"audio_input_tokens{suffix}"] = input_rate
+                rates[f"audio_cached_tokens{suffix}"] = cached_rate
+            rates[f"output_tokens{suffix}"] = (
+                per_million(output_price * output_factor) * multiplier
+            )
+
+    if image_generation:
+        # Image generation is billed separately from the text model's service tier.
+        rates.update(
+            image_input_tokens=per_million(8.00),
+            image_cached_tokens=per_million(2.00),
+            image_output_tokens=per_million(30.00),
+        )
+    return rates
 
 
 gpt_5_6_sol_pricing = openai_cached_text_pricing(input_price=4.00, output_price=20.00)
 gpt_5_6_terra_pricing = openai_cached_text_pricing(input_price=2.00, output_price=12.00)
 gpt_5_6_luna_pricing = openai_cached_text_pricing(input_price=0.20, output_price=1.20)
 
-# Source: https://developers.openai.com/api/docs/pricing
-gpt_6_astra_pricing = openai_cached_text_pricing(input_price=10.00, output_price=50.00)
+gpt_6_astra_pricing = openai_cached_text_pricing(
+    input_price=10.00, output_price=50.00, tiers=("flex", "priority", "ultrafast")
+)
 gpt_6_sol_pricing = openai_cached_text_pricing(input_price=2.00, output_price=10.00)
 gpt_6_1_sol_pricing = openai_cached_text_pricing(
-    input_price=2.00, output_price=10.00, cache_read_multiplier=0.05
+    input_price=2.00,
+    output_price=10.00,
+    cache_read_multiplier=0.05,
+    tiers=("flex", "priority", "ultrafast"),
 )
 gpt_6_1_terra_pricing = openai_cached_text_pricing(
     input_price=1.00, output_price=5.00, cache_read_multiplier=0.05
 )
 gpt_6_luna_pricing = openai_cached_text_pricing(input_price=0.10, output_price=0.50)
 
+# GPT-6.2 and 6.3 have no Flex tier. Only GPT-6.2 offers promotional Ultrafast.
+gpt_6_2_astra_pricing = openai_cached_text_pricing(
+    input_price=8.00,
+    output_price=40.00,
+    cache_read_multiplier=0.05,
+    tiers=("priority", "ultrafast", "ultrafast_promo"),
+)
+gpt_6_2_sol_pricing = openai_cached_text_pricing(
+    input_price=2.00,
+    output_price=10.00,
+    cache_read_multiplier=0.05,
+    tiers=("priority", "ultrafast", "ultrafast_promo"),
+)
+gpt_6_3_astra_pricing = openai_cached_text_pricing(
+    input_price=8.00,
+    output_price=40.00,
+    cache_read_multiplier=0.05,
+    tiers=("priority",),
+    audio_input=True,
+)
 
-def openai_ultrafast_rates(
-    rates: dict[str, float], *, tier: str, multiplier: float
+
+# Specialized configurations have their own tier and cache-write availability.
+# https://developers.openai.com/api/docs/pricing#specialized-models
+def openai_specialized_pricing(
+    input_price: float,
+    output_price: float,
+    cache_read_multiplier: float,
+    *,
+    fast: bool = False,
+    cache_writes: bool = True,
 ) -> dict[str, float]:
-    return {
-        f"{token_type}_{tier}{context}": rates[f"{token_type}{context}"] * multiplier
-        for token_type in (
-            "input_tokens",
-            "cached_tokens",
-            "cache_write_tokens",
-            "output_tokens",
-        )
-        for context in ("", "_long")
-    }
+    return openai_cached_text_pricing(
+        input_price=input_price,
+        output_price=output_price,
+        cache_read_multiplier=cache_read_multiplier,
+        tiers=("priority",) if fast else (),
+        cache_writes=cache_writes,
+        image_generation=False,
+    )
 
 
-def gpt_6_2_pricing(*, input_price: float, output_price: float) -> dict[str, float]:
-    # GPT-6.2 offers Batch and discounted background processing in place of Flex.
-    rates = {
-        key: rate
-        for key, rate in openai_cached_text_pricing(
-            input_price=input_price,
-            output_price=output_price,
-            cache_read_multiplier=0.05,
-        ).items()
-        if "_flex" not in key
-    }
-    return {
-        **rates,
-        **openai_ultrafast_rates(rates, tier="ultrafast", multiplier=6),
-        **openai_ultrafast_rates(rates, tier="ultrafast_promo", multiplier=3),
-    }
+gpt_6_2_astra_healthcare_pricing = openai_specialized_pricing(
+    8.00, 40.00, 0.05, fast=True
+)
+gpt_rosalind_pricing = {
+    "input_tokens": per_million(5.00),
+    "cached_tokens": per_million(0.50),
+    "output_tokens": per_million(25.00),
+}
 
-
-gpt_6_2_astra_pricing = gpt_6_2_pricing(input_price=8.00, output_price=40.00)
-gpt_6_2_sol_pricing = gpt_6_2_pricing(input_price=2.00, output_price=10.00)
-for rates in (gpt_6_astra_pricing, gpt_6_1_sol_pricing):
-    rates.update(openai_ultrafast_rates(rates, tier="ultrafast", multiplier=6))
 
 # Codex mini pricing.
 # Source: https://platform.openai.com/docs/pricing
@@ -825,11 +849,21 @@ gpt_realtime_2_pricing = {
     "image_cached_tokens": per_million(0.50),
 }
 
+
 # Anthropic pricing (Claude API).
 # Source: https://platform.claude.com/docs/en/about-claude/pricing
 # Notes:
 # - `cache_creation_input_tokens` == prompt cache writes (default 5m TTL).
 # - `cache_read_input_tokens` == prompt cache reads/hits.
+# - One-hour writes cost 2x input. Fast mode doubles all token rates, including cache.
+def _anthropic_rates(model: str, base: dict[str, float]) -> dict[str, float]:
+    rates = {**base, "cache_creation_input_tokens_1h": 2 * base["input_tokens"]}
+    if "input_tokens_long" in base:
+        rates["cache_creation_input_tokens_1h_long"] = 2 * base["input_tokens_long"]
+    if model in ANTHROPIC_FAST_MODELS:
+        rates.update({f"{key}_fast": 2 * price for key, price in rates.items()})
+    return rates
+
 
 claude_opus_4_6_pricing = {
     "input_tokens": per_million(5.00),
@@ -993,6 +1027,15 @@ gpt_image_2_pricing = {
     "image_output_tokens": per_million(30.00),
 }
 
+gpt_audio_pricing = {
+    "input_tokens": per_million(2.50),
+    "output_tokens": per_million(10.00),
+    "audio_input_tokens": per_million(32.00),
+    "audio_output_tokens": per_million(64.00),
+}
+
+gpt_live_pricing = {"audio_minutes": 0.05, "standby_minutes": 0.02}
+
 gpt_realtime_mini_pricing = {
     "input_tokens": per_million(0.60),
     "cached_tokens": per_million(0.06),
@@ -1065,12 +1108,8 @@ pricing = {
             "video_seconds_1024": 0.50,
         },
         # Audio
-        "gpt-audio": {
-            "input_tokens": per_million(2.50),
-            "output_tokens": per_million(10.00),
-            "audio_input_tokens": per_million(32.00),
-            "audio_output_tokens": per_million(64.00),
-        },
+        "gpt-audio-1.5": gpt_audio_pricing,
+        "gpt-audio": gpt_audio_pricing,
         "gpt-audio-mini": {
             "input_tokens": per_million(0.60),
             "output_tokens": per_million(2.40),
@@ -1093,7 +1132,8 @@ pricing = {
         },
         "gpt-live-transcribe": {"audio_minutes": 0.017},
         "gpt-transcribe": {"audio_minutes": 0.0045},
-        "gpt-live-1": {"audio_minutes": 0.05},
+        "gpt-live-1.1": gpt_live_pricing,
+        "gpt-live-1": gpt_live_pricing,
         # Speech / transcription (STT + TTS)
         # Source: https://platform.openai.com/docs/pricing
         "gpt-4o-mini-tts": {
@@ -1126,6 +1166,7 @@ pricing = {
             "input_characters": per_million(30.00),
         },
         "gpt-5": gpt_5_pricing,
+        "gpt-6.3-astra": gpt_6_3_astra_pricing,
         "gpt-6.2-astra": gpt_6_2_astra_pricing,
         "gpt-6.2-sol": gpt_6_2_sol_pricing,
         "gpt-6.1-sol": gpt_6_1_sol_pricing,
@@ -1139,10 +1180,51 @@ pricing = {
             "input_tokens_decisions": per_million(0.10),
             "input_tokens_decisions_long": per_million(0.20),
         },
+        "gpt-6.3-astra-healthcare": gpt_6_2_astra_healthcare_pricing,
+        "gpt-6.2-astra-healthcare": gpt_6_2_astra_healthcare_pricing,
+        "gpt-6.2-sol-healthcare": openai_specialized_pricing(
+            2.00, 10.00, 0.05, fast=True
+        ),
+        "gpt-6.1-sol-healthcare": openai_specialized_pricing(
+            2.00, 10.00, 0.05, fast=True, cache_writes=False
+        ),
+        "gpt-6.1-terra-healthcare": openai_specialized_pricing(
+            1.00, 5.00, 0.05, fast=True
+        ),
+        "gpt-6-astra-healthcare": openai_specialized_pricing(
+            10.00, 50.00, 0.10, fast=True, cache_writes=False
+        ),
+        "gpt-6-luna-healthcare": openai_specialized_pricing(
+            0.10, 0.50, 0.10, fast=True
+        ),
+        "gpt-6.2-astra-law": openai_specialized_pricing(8.00, 40.00, 0.05),
+        "gpt-6-astra-law": openai_specialized_pricing(
+            10.00, 50.00, 0.10, cache_writes=False
+        ),
+        "gpt-6-rosalind": openai_specialized_pricing(10.00, 50.00, 0.10),
+        "gpt-rosalind-research": gpt_rosalind_pricing,
+        "gpt-rosalind-discovery": gpt_rosalind_pricing,
+        "gpt-6-cyber": openai_specialized_pricing(20.00, 100.00, 0.10),
+        "gpt-5.5-cyber-preview": {
+            "input_tokens": per_million(12.50),
+            "cached_tokens": per_million(1.25),
+            "output_tokens": per_million(75.00),
+        },
+        "chat-latest": {
+            "input_tokens": per_million(5.00),
+            "cached_tokens": per_million(0.50),
+            "output_tokens": per_million(30.00),
+        },
+        "gpt-5-search-api": {
+            "input_tokens": per_million(1.25),
+            "cached_tokens": per_million(0.125),
+            "output_tokens": per_million(10.00),
+        },
         "gpt-5.6-cyber": {
             "input_tokens": per_million(12.50),
             "cached_tokens": per_million(1.25),
             "cache_write_tokens": per_million(15.625),
+            "cache_write_tokens_12h": per_million(31.25),
             "output_tokens": per_million(75.00),
         },
         "gpt-5.6": gpt_5_6_sol_pricing,
@@ -1160,6 +1242,8 @@ pricing = {
         "gpt-5.4-mini": gpt_5_4_mini_pricing,
         "gpt-5.4-mini-2026-03-17": gpt_5_4_mini_pricing,
         "gpt-5.2": gpt_5_2_pricing,
+        "gpt-5.2-pro": gpt_5_2_pro_pricing,
+        "gpt-5.2-pro-2025-12-11": gpt_5_2_pro_pricing,
         "computer-use-preview": computer_use_preview_pricing,
         "gpt-5.3-codex": gpt_5_3_pricing,
         "gpt-5.2-codex": gpt_5_2_pricing,
@@ -1321,7 +1405,10 @@ pricing = {
         "claude-haiku-3": claude_haiku_3_pricing,
     },
     "grok": {
-        # Source: https://docs.x.ai/developers/pricing (retrieved 2026-08-17).
+        # Source: https://docs.grok.com/developers/pricing
+        "grok-4.7": grok_text_pricing(
+            input_price=2.00, cached_price=0.50, output_price=6.00
+        ),
         "grok-4.6": grok_text_pricing(
             input_price=2.00, cached_price=0.50, output_price=6.00
         ),
@@ -1456,6 +1543,20 @@ pricing = {
             "output_tokens": per_million(8),
         },
     },
+}
+
+
+pricing["anthropic"] = {
+    model: _anthropic_rates(model, base) for model, base in pricing["anthropic"].items()
+}
+
+
+# All current OpenAI long-context rates start above 272K input tokens.
+# Derive the model list from the rates so new variants cannot miss the cutoff.
+OPENAI_LONG_CONTEXT_THRESHOLDS = {
+    model: 272_000
+    for model, rates in pricing["openai"].items()
+    if "input_tokens_long" in rates
 }
 
 
